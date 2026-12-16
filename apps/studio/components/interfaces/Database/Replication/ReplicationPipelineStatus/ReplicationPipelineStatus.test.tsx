@@ -1,9 +1,11 @@
-import { screen, within } from '@testing-library/react'
+import { QueryClient } from '@tanstack/react-query'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import type { components } from 'api-types'
 import { HttpResponse } from 'msw'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { ReplicationPipelineStatus } from './ReplicationPipelineStatus'
+import { replicationKeys } from '@/data/replication/keys'
 import { PipelineRequestStatusProvider } from '@/state/replication-pipeline-request-status'
 import { customRender } from '@/tests/lib/custom-render'
 import { addAPIMock } from '@/tests/lib/msw'
@@ -33,7 +35,11 @@ const pipeline: PipelineResponse = {
 
 const mockPipelineQueries = ({
   tableStatuses = [],
+  walStatus = 'reserved',
+  isSlotActive = true,
 }: {
+  walStatus?: NonNullable<PipelineReplicationStatusResponse['apply_lag']>['wal_status']
+  isSlotActive?: boolean
   tableStatuses?: PipelineReplicationStatusResponse['table_statuses']
 } = {}) => {
   addAPIMock({
@@ -57,8 +63,8 @@ const mockPipelineQueries = ({
       HttpResponse.json<PipelineReplicationStatusResponse>({
         pipeline_id: '42',
         apply_lag: {
-          active: true,
-          wal_status: 'reserved',
+          active: isSlotActive,
+          wal_status: walStatus,
           restart_lsn_bytes: 0,
           confirmed_flush_lsn_bytes: 0,
           safe_wal_size_bytes: null,
@@ -78,6 +84,57 @@ describe('ReplicationPipelineStatus', () => {
           pipelines: [pipeline],
         }),
     })
+  })
+
+  test.each([
+    ['lost', 'Replication cannot continue', 'Review recovery steps'],
+    ['unreserved', 'Replication changes at risk', 'Review how to protect changes'],
+  ] as const)(
+    'shows a %s WAL warning ahead of a disconnected slot',
+    async (walStatus, title, action) => {
+      mockPipelineQueries({ walStatus, isSlotActive: false })
+      customRender(
+        <PipelineRequestStatusProvider>
+          <ReplicationPipelineStatus />
+        </PipelineRequestStatusProvider>
+      )
+
+      expect(await screen.findByText(title)).toBeVisible()
+      expect(screen.getByRole('link', { name: action })).toHaveAttribute(
+        'href',
+        expect.stringContaining('#respond-based-on-the-slot-status')
+      )
+      expect(screen.queryByText('Pipeline disconnected')).not.toBeInTheDocument()
+    }
+  )
+
+  test('hides live WAL warnings when the pipeline list reports a move', async () => {
+    mockPipelineQueries({ walStatus: 'lost' })
+    const queryClient = new QueryClient()
+    customRender(
+      <PipelineRequestStatusProvider>
+        <ReplicationPipelineStatus />
+      </PipelineRequestStatusProvider>,
+      { queryClient }
+    )
+
+    expect(await screen.findByText('Replication cannot continue')).toBeVisible()
+
+    addAPIMock({
+      method: 'get',
+      path: '/platform/replication/:ref/pipelines',
+      response: () =>
+        HttpResponse.json<components['schemas']['PipelinesResponse_Output']>({
+          pipelines: [{ ...pipeline, lifecycle_state: 'moving' }],
+        }),
+    })
+    await act(() =>
+      queryClient.invalidateQueries({ queryKey: replicationKeys.pipelines('default') })
+    )
+
+    await waitFor(() =>
+      expect(screen.queryByText('Replication cannot continue')).not.toBeInTheDocument()
+    )
   })
 
   test('preserves the overview structure while pipeline details load', async () => {
